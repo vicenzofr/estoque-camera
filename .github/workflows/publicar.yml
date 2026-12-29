@@ -1,0 +1,53 @@
+name: Publicar app
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy onnx
+      - name: Montar a pagina com o leitor dentro
+        shell: python
+        run: |
+          import base64, io, json, os, tarfile, urllib.request
+          import numpy as np, onnx
+          from onnx import numpy_helper as nh
+          baixa = lambda u: urllib.request.urlopen(u).read()
+          g = onnx.load_from_string(baixa('https://media.githubusercontent.com/media/onnx/models/main/validated/vision/classification/mobilenet/model/mobilenetv2-12.onnx')).graph
+          I = {i.name: nh.to_array(i) for i in g.initializer}
+          L, S, B, W = [], [], [], []
+          for n in g.node:
+              if n.op_type != 'Conv': continue
+              w, b = I[n.input[1]], I[n.input[2]]
+              a = {x.name: x for x in n.attribute}
+              dw = a['group'].i > 1
+              w = w.transpose(2, 3, 0, 1) if dw else w.transpose(2, 3, 1, 0)
+              f = w.reshape(-1, b.size)
+              s = np.maximum(np.abs(f).max(0), 1e-9) / 127
+              L.append([int(dw), a['strides'].ints[0], *w.shape]); S.append(s); B.append(b); W.append(np.round(f / s).astype(np.int8).ravel())
+          e = lambda x, t: base64.b64encode(np.concatenate(x).astype(t).tobytes()).decode()
+          modelo = json.dumps({'layers': L, 'scale': e(S, '<f4'), 'bias': e(B, '<f4'), 'weights': e(W, 'i1')})
+          tgz = tarfile.open(fileobj=io.BytesIO(baixa('https://registry.npmjs.org/@tensorflow/tfjs/-/tfjs-4.22.0.tgz')))
+          tf = tgz.extractfile('package/dist/tf.min.js').read().decode().replace('</script', '<\\/script')
+          h = open('pagina.html', encoding='utf-8').read()
+          assert h.count('@@M@@') == 1 and h.count('@@T@@') == 1
+          os.makedirs('site', exist_ok=True)
+          open('site/index.html', 'w', encoding='utf-8').write(h.replace('@@M@@', modelo).replace('@@T@@', tf))
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
